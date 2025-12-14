@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:latihan_supabase/local/task_local_db.dart';
 
 import '../api/task_api.dart';
 import '../models/task.dart';
 
 class TaskProvider extends ChangeNotifier {
   final TaskApiService _apiService;
+  final TaskLocalDb _localDb;
 
-  TaskProvider(this._apiService);
+  TaskProvider(this._apiService, this._localDb);
 
-  // Auth state
   bool _isAuthenticated = false;
   bool _isAuthLoading = true;
   bool _isTaskLoading = false;
@@ -16,20 +17,23 @@ class TaskProvider extends ChangeNotifier {
   String? _userId;
   String? _errorMessage;
 
-  // Task state
   List<Task> _tasks = [];
 
-  // Getters
+  bool _isSyncing = false;
+
   bool get isAuthenticated => _isAuthenticated;
-  bool get isLoading => _isAuthLoading; // For backward compatibility
+  bool get isLoading => _isAuthLoading;
   bool get isAuthLoading => _isAuthLoading;
   bool get isTaskLoading => _isTaskLoading;
+  bool get isSyncing => _isSyncing;
   String? get email => _email;
   String? get userId => _userId;
   String? get errorMessage => _errorMessage;
   List<Task> get tasks => _tasks;
 
-  // Check saved session on app start
+  int get unsyncedCount =>
+      _tasks.where((task) => task.isSynced == false).length;
+
   Future<void> checkSession() async {
     _isAuthLoading = true;
     notifyListeners();
@@ -39,6 +43,7 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = session['email'];
       _userId = session['userId'];
+      await loadTasksOfflineFirst();
     }
 
     _isAuthLoading = false;
@@ -59,6 +64,8 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = result['user']['email'];
       _userId = result['user']['id'];
+      await loadTasksOfflineFirst();
+
       notifyListeners();
       return true;
     } else {
@@ -82,6 +89,9 @@ class TaskProvider extends ChangeNotifier {
       _isAuthenticated = true;
       _email = result['user']['email'];
       _userId = result['user']['id'].toString();
+
+      await loadTasksOfflineFirst();
+
       notifyListeners();
       return true;
     } else {
@@ -94,6 +104,8 @@ class TaskProvider extends ChangeNotifier {
   // Logout
   Future<void> logout() async {
     await _apiService.logout();
+    await _localDb.clearAll();
+
     _isAuthenticated = false;
     _email = null;
     _userId = null;
@@ -101,11 +113,45 @@ class TaskProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  // === TASK OPERATIONS ===
+  Future<void> loadTasksOfflineFirst() async {
+    if (_userId == null) return;
 
-  // Load all tasks
+    _isTaskLoading = true;
+    _errorMessage = null;
+    notifyListeners();
+
+    try {
+      _tasks = await _localDb.getAllTasks();
+      notifyListeners();
+
+      _isSyncing = true;
+      notifyListeners();
+
+      final remoteTasks = await _apiService.getTasks();
+
+      final normalizedRemote = remoteTasks.map((t) {
+        return t.copyWith(
+          userId: _userId!,
+          isSynced: true,
+        );
+      }).toList();
+
+      await _localDb.replaceAllTasks(normalizedRemote);
+
+      _tasks = await _localDb.getAllTasks();
+      _errorMessage = null;
+    } catch (e) {
+      _errorMessage = 'Gagal sinkronisasi dengan server (mode offline).';
+    }
+
+    _isSyncing = false;
+    _isTaskLoading = false;
+    notifyListeners();
+  }
+
+  //  TASK OPERATIONS
+
   Future<void> loadTasks() async {
-    // Avoid multiple simultaneous loads
     if (_isTaskLoading && _tasks.isEmpty) return;
 
     _isTaskLoading = true;
@@ -123,72 +169,136 @@ class TaskProvider extends ChangeNotifier {
     notifyListeners();
   }
 
-  // Add new task
   Future<bool> addTask(String title, String description) async {
     if (_userId == null) return false;
 
-    final task = Task(
+    _errorMessage = null;
+
+    final localTask = Task(
       title: title,
       description: description,
       userId: _userId!,
+      completed: false,
+      isSynced: false,
+      createdAt: DateTime.now(),
     );
 
-    final createdTask = await _apiService.createTask(task);
+    final localId = await _localDb.insertTask(localTask);
+    final insertedTask = localTask.copyWith(localId: localId);
 
-    if (createdTask != null) {
-      _tasks.insert(0, createdTask);
+    _tasks.insert(0, insertedTask);
+    notifyListeners();
+
+    try {
+      final createdOnServer = await _apiService.createTask(insertedTask);
+
+      if (createdOnServer != null) {
+        final syncedTask = insertedTask.copyWith(
+          serverId: createdOnServer.serverId,
+          isSynced: true,
+          createdAt: createdOnServer.createdAt ?? insertedTask.createdAt,
+        );
+
+        await _localDb.updateTask(syncedTask);
+
+        final index =
+            _tasks.indexWhere((t) => t.localId == insertedTask.localId);
+        if (index != -1) {
+          _tasks[index] = syncedTask;
+        }
+
+        notifyListeners();
+        return true;
+      } else {
+        _errorMessage = 'Task disimpan lokal tetapi gagal ke server.';
+        notifyListeners();
+        return true;
+      }
+    } catch (e) {
+      _errorMessage = 'Mode offline: task disimpan lokal.';
       notifyListeners();
       return true;
     }
-
-    _errorMessage = 'Gagal menambahkan task';
-    notifyListeners();
-    return false;
   }
 
   // Toggle task completion
   Future<bool> toggleTask(Task task) async {
-    final updatedTask = Task(
-      id: task.id,
-      title: task.title,
-      description: task.description,
+    final updatedLocal = task.copyWith(
       completed: !task.completed,
-      userId: task.userId,
-      createdAt: task.createdAt,
+      isSynced: false,
     );
 
-    final success = await _apiService.updateTask(updatedTask);
+    await _localDb.updateTask(updatedLocal);
 
-    if (success) {
-      final index = _tasks.indexWhere((t) => t.id == task.id);
-      if (index != -1) {
-        _tasks[index] = updatedTask;
-        notifyListeners();
-      }
+    final index = _tasks.indexWhere((t) => t.localId == task.localId);
+    if (index != -1) {
+      _tasks[index] = updatedLocal;
+      notifyListeners();
+    }
+
+    if (task.serverId == null) {
       return true;
     }
 
-    _errorMessage = 'Gagal mengupdate task';
-    notifyListeners();
-    return false;
-  }
+    try {
+      final success = await _apiService.updateTask(
+        updatedLocal.copyWith(
+          serverId: task.serverId,
+        ),
+      );
 
-  // Delete task
-  Future<bool> deleteTask(int taskId) async {
-    final success = await _apiService.deleteTask(taskId);
+      if (success) {
+        final syncedTask = updatedLocal.copyWith(
+          isSynced: true,
+        );
 
-    if (success) {
-      _tasks.removeWhere((task) => task.id == taskId);
+        await _localDb.updateTask(syncedTask);
+
+        final idx = _tasks.indexWhere((t) => t.localId == syncedTask.localId);
+        if (idx != -1) {
+          _tasks[idx] = syncedTask;
+          notifyListeners();
+        }
+
+        return true;
+      } else {
+        _errorMessage = 'Gagal mengupdate task di server.';
+        notifyListeners();
+        return false;
+      }
+    } catch (e) {
+      _errorMessage = 'Mode offline: perubahan hanya tersimpan lokal.';
       notifyListeners();
       return true;
     }
-
-    _errorMessage = 'Gagal menghapus task';
-    notifyListeners();
-    return false;
   }
 
-  // Clear error message
+  // Delete task
+  Future<bool> deleteTask(Task task) async {
+    if (task.localId == null) return false;
+
+    await _localDb.deleteTask(task.localId!);
+    _tasks.removeWhere((t) => t.localId == task.localId);
+    notifyListeners();
+
+    if (task.serverId == null) {
+      return true;
+    }
+
+    try {
+      final success = await _apiService.deleteTask(task.serverId!);
+      if (!success) {
+        _errorMessage = 'Gagal menghapus task di server.';
+        notifyListeners();
+      }
+      return success;
+    } catch (e) {
+      _errorMessage = 'Mode offline: task hanya terhapus di lokal.';
+      notifyListeners();
+      return true;
+    }
+  }
+
   void clearError() {
     _errorMessage = null;
     notifyListeners();
